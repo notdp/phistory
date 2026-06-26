@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -101,6 +102,7 @@ def run_pty(
         if debug:
             print(f"[run_pty {time.monotonic() - start:6.2f}s] {msg}", file=sys.stderr, flush=True)
 
+    marker_needle = re.sub(r"\s+", "", ready_marker)
     buf = bytearray()
     start = time.monotonic()
     sent = False
@@ -129,17 +131,19 @@ def run_pty(
                 pass  # EIO after the slave side closes; treat as no data
 
         now = time.monotonic()
-        text = buf.decode("utf-8", "replace")
+        # Match against escape-stripped, whitespace-free text: the TUI positions
+        # the marker with cursor moves, so the raw stream has no contiguous needle.
+        visible = _visible(buf.decode("utf-8", "replace")) if not sent else ""
         # Track how long a dialog has been continuously on screen. Keying off
         # elapsed presence (not byte-stability) survives spinners/cursor blinks
         # that would otherwise keep resetting a "buffer settled" timer forever.
-        if not sent and _is_dialog(text):
+        if not sent and _is_dialog(visible):
             if dialog_since is None:
                 dialog_since = now
         else:
             dialog_since = None
 
-        if not sent and ready_marker in text:
+        if not sent and marker_needle in visible:
             time.sleep(0.4)  # let the input box settle before typing
             _pty_write(fd, message.encode("utf-8") + b"\r")
             sent = True
@@ -249,10 +253,23 @@ def _safe_signal(pid: int, sig: int) -> None:
         pass
 
 
-# Only inert prompts whose Enter default is safe in the isolated temp workdir.
-_DIALOG_HINTS = ("Enter to confirm", "to continue")
+# CSI/OSC escape sequences. Claude's TUI lays text out with cursor-position
+# moves (e.g. `\x1b[5Gfor\x1b[9Gshortcuts`), so a marker is not a contiguous
+# substring of the raw stream until these are removed.
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 
-def _is_dialog(text: str) -> bool:
-    tail = text[-2000:]
+def _visible(text: str) -> str:
+    """Strip escape sequences and whitespace so cursor-positioned layout (which
+    replaces spaces with column moves) still matches a plain needle."""
+    return re.sub(r"\s+", "", _ANSI_RE.sub("", text))
+
+
+# Inert prompts whose Enter default is safe in the isolated temp workdir, stored
+# whitespace-free to match _visible() output.
+_DIALOG_HINTS = ("Entertoconfirm", "tocontinue")
+
+
+def _is_dialog(visible: str) -> bool:
+    tail = visible[-2000:]
     return any(hint in tail for hint in _DIALOG_HINTS)

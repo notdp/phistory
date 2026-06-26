@@ -57,6 +57,28 @@ def test_run_pty_preserves_cwd_and_env(tmp_path: Path):
     assert "probe=probe-value" in result.stdout
 
 
+# The marker laid out with cursor-position escapes (as Claude's TUI emits it):
+# the raw stream has no contiguous "for shortcuts", only column moves between words.
+_ANSI_MARKER = """
+    import sys
+    sys.stdout.write("\\x1b[3G?\\x1b[5Gfor\\x1b[9Gshortcuts\\n")
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    sys.stdout.write("typed=%s" % line)
+    sys.stdout.flush()
+    sys.exit(0)
+"""
+
+
+def test_run_pty_detects_marker_split_by_ansi_cursor_moves(tmp_path: Path):
+    child = _write_child(tmp_path, "ansi.py", _ANSI_MARKER)
+
+    result = run_pty([sys.executable, str(child)], message="go", settle=2.0, ready_timeout=10)
+
+    assert result.returncode == 0  # marker recognized despite escape codes -> typed -> clean exit
+    assert "typed=go" in result.stdout
+
+
 # An inert dialog, then (after Enter clears it) the real ready marker.
 _DIALOG_THEN_MARKER = """
     import sys
