@@ -91,13 +91,16 @@ _NO_MARKER = """
 """
 
 
-def test_run_pty_without_marker_or_dialog_times_out_without_spam(tmp_path: Path):
+def test_run_pty_bails_on_ready_timeout_without_spam(tmp_path: Path):
     child = _write_child(tmp_path, "noise.py", _NO_MARKER)
 
-    result = run_pty([sys.executable, str(child)], message="x", timeout=2, settle=1.0, check=False)
+    # ready_timeout (1s) is far below the overall timeout (20s): the marker never
+    # appears, so it must bail on the short ready budget, not hang on the long one.
+    result = run_pty([sys.executable, str(child)], message="x", ready_timeout=1.0, timeout=20, check=False)
 
-    assert result.returncode != 0  # force-killed at the bounded timeout, not hung
+    assert result.returncode != 0  # force-killed after the bounded ready wait
     assert "typed=" not in result.stdout  # never typed: no marker ever appeared
+    assert "ready marker" in result.stdout  # fail-fast diagnostic, not a silent timeout
 
 
 # A persistent inert dialog that never yields a ready marker; echoes each Enter.

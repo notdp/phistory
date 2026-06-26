@@ -51,6 +51,7 @@ def run_pty(
     check: bool = True,
     message: str = "",
     ready_marker: str = "for shortcuts",
+    ready_timeout: float = 90.0,
     settle: float = 5.0,
     exit_grace: float = 30.0,
 ) -> CommandResult:
@@ -60,7 +61,12 @@ def run_pty(
     box), types ``message`` once, then after ``settle`` seconds sends SIGINT to the
     child so a wrapper like claude-tap runs its graceful shutdown / export hook. We
     wait up to ``exit_grace`` for it to quit; if it overruns we SIGKILL the process
-    group as a last resort. Every wait is non-blocking, so the call can never hang.
+    group as a last resort.
+
+    If ``ready_marker`` is not reached within ``ready_timeout`` (much shorter than
+    the overall ``timeout``), we bail out as a failure rather than waiting on an
+    unknown TUI gate — the returned output tail shows whatever screen blocked us.
+    Every wait is non-blocking, so the call can never hang.
     A PTY has one stream, returned as ``stdout``.
     """
     merged_env = os.environ.copy()
@@ -101,10 +107,10 @@ def run_pty(
     sent_at = 0.0
     exit_requested_at: float | None = None
     last_sig = 0.0
-    prev_len = 0
-    last_growth = start
+    dialog_since: float | None = None
     last_advance = 0.0
     clears = 0
+    ready_timed_out = False
     returncode: int | None = None
 
     while time.monotonic() - start < timeout:
@@ -123,17 +129,29 @@ def run_pty(
                 pass  # EIO after the slave side closes; treat as no data
 
         now = time.monotonic()
-        if len(buf) != prev_len:
-            prev_len = len(buf)
-            last_growth = now
         text = buf.decode("utf-8", "replace")
+        # Track how long a dialog has been continuously on screen. Keying off
+        # elapsed presence (not byte-stability) survives spinners/cursor blinks
+        # that would otherwise keep resetting a "buffer settled" timer forever.
+        if not sent and _is_dialog(text):
+            if dialog_since is None:
+                dialog_since = now
+        else:
+            dialog_since = None
+
         if not sent and ready_marker in text:
             time.sleep(0.4)  # let the input box settle before typing
             _pty_write(fd, message.encode("utf-8") + b"\r")
             sent = True
             sent_at = now
             log("marker seen -> typed message")
-        elif not sent and clears < 3 and now - last_growth >= 1.2 and now - last_advance >= 1.2 and _is_dialog(text):
+        elif (
+            not sent
+            and clears < 3
+            and dialog_since is not None
+            and now - dialog_since >= 1.5
+            and now - last_advance >= 1.5
+        ):
             # An inert pre-input prompt (security notice, "press Enter to continue").
             # Press Enter to advance toward the input box; capped so unrelated output
             # never turns into an Enter-spam loop. Clearing is not success: we keep
@@ -141,6 +159,7 @@ def run_pty(
             _pty_write(fd, b"\r")
             last_advance = now
             clears += 1
+            dialog_since = None
             log(f"pre-input dialog -> Enter ({clears}/3)")
         elif sent and exit_requested_at is None and now - sent_at >= settle:
             # SIGINT to claude-tap triggers its graceful shutdown: it stops the
@@ -157,6 +176,12 @@ def run_pty(
         returncode = reap()
         if returncode is not None:
             log(f"child exited rc={returncode}")
+            break
+        # Fail fast on an unknown pre-input gate instead of waiting out the full
+        # capture timeout; the output tail will show whatever screen blocked us.
+        if not sent and now - start >= ready_timeout:
+            ready_timed_out = True
+            log(f"ready_timeout: marker {ready_marker!r} not seen in {ready_timeout:.0f}s")
             break
         # Bounded wait after we asked the client to quit; never hang on cleanup.
         if exit_requested_at is not None and now - exit_requested_at >= exit_grace:
@@ -201,6 +226,8 @@ def run_pty(
         pass
 
     output = buf.decode("utf-8", "replace")
+    if ready_timed_out:
+        output += f"\n[run_pty] ready marker {ready_marker!r} not seen within {ready_timeout:.0f}s\n"
     result = CommandResult(tuple(argv), returncode, output, "")
     if check and returncode != 0:
         command = " ".join(argv)
