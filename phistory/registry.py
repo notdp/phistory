@@ -4,7 +4,7 @@ from phistory.models import AgentSpec
 
 CLAUDE_CODE = AgentSpec(
     id="claude-code",
-    display_name="Claude Code",
+    display_name="Claude Code -p",
     package="@anthropic-ai/claude-code",
     tap_client="claude",
     fake_env={"ANTHROPIC_API_KEY": "fake"},
@@ -19,6 +19,32 @@ CLAUDE_CODE = AgentSpec(
         "--no-session-persistence",
         "-p",
         "Reply with one short sentence.",
+    ),
+)
+
+# Same package as CLAUDE_CODE, but captured in interactive (TUI) mode instead of
+# headless `-p`. Print mode strips interactive-only tools (AskUserQuestion,
+# EnterPlanMode, ExitPlanMode, DesignSync, Monitor, PushNotification); this
+# profile drives a real TUI session via PTY so those tools appear in the capture.
+CLAUDE_CODE_INTERACTIVE = AgentSpec(
+    id="claude-code-interactive",
+    display_name="Claude Code",
+    package="@anthropic-ai/claude-code",
+    tap_client="claude",
+    fake_env={"ANTHROPIC_API_KEY": "phistory-fake"},
+    extra_env={
+        "DISABLE_AUTOUPDATER": "1",
+        "DISABLE_UPDATES": "1",
+        "CI": "1",
+    },
+    home_profile="claude",
+    tty_message="Reply with one short sentence.",
+    run_args=(
+        "--no-yolo",
+        "--",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
     ),
 )
 
@@ -188,7 +214,9 @@ PI = AgentSpec(
     ),
 )
 
-AGENTS: dict[str, AgentSpec] = {agent.id: agent for agent in (CLAUDE_CODE, CODEX, HERMES, KIMI, OPENCLAW, OPENCODE, PI)}
+AGENTS: dict[str, AgentSpec] = {
+    agent.id: agent for agent in (CLAUDE_CODE, CLAUDE_CODE_INTERACTIVE, CODEX, HERMES, KIMI, OPENCLAW, OPENCODE, PI)
+}
 
 
 def get_agent(agent_id: str) -> AgentSpec:

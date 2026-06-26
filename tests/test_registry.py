@@ -2,7 +2,16 @@ from phistory.registry import get_agent, parse_agent_ids
 
 
 def test_parse_default_agents():
-    assert parse_agent_ids(None) == ["claude-code", "codex", "hermes", "kimi", "openclaw", "opencode", "pi"]
+    assert parse_agent_ids(None) == [
+        "claude-code",
+        "claude-code-interactive",
+        "codex",
+        "hermes",
+        "kimi",
+        "openclaw",
+        "opencode",
+        "pi",
+    ]
 
 
 def test_get_agent_has_capture_contract():
