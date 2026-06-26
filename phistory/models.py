@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 PackageSource = Literal["npm", "pypi", "github-release"]
-HomeProfile = Literal["none", "hermes", "kimi", "openclaw", "opencode", "pi"]
+HomeProfile = Literal["none", "claude", "hermes", "kimi", "openclaw", "opencode", "pi"]
 TapMode = Literal["auto", "reverse", "forward"]
 
 
@@ -24,6 +24,9 @@ class AgentSpec:
     tap_mode: TapMode = "auto"
     extra_env: dict[str, str] = field(default_factory=dict)
     fake_chatgpt_auth: bool = False
+    # When set, the agent is captured interactively (no -p): the client runs in a
+    # PTY and this string is typed as the first message. None keeps the headless path.
+    tty_message: str | None = None
 
 
 @dataclass(frozen=True)

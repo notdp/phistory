@@ -13,7 +13,7 @@ from phistory import packages
 from phistory.models import CaptureResult, CaptureTarget
 from phistory.static_prompts.extract import extract_static_prompts, static_prompts_meta
 from phistory.storage import copy_trace, is_captured, latest_trace, prepare_version_dir, remove_if_exists, write_meta
-from phistory.subprocesses import run
+from phistory.subprocesses import run, run_pty
 
 _VOLATILE_TEXT_PATTERNS = (
     (re.compile(r"\bcch=[^;\s]+"), "cch=<normalized>"),
@@ -28,7 +28,9 @@ _VOLATILE_TEXT_PATTERNS = (
     (re.compile(r"<current_date>\d{4}-\d{2}-\d{2}</current_date>"), "<current_date>$PHISTORY_DATE</current_date>"),
     (re.compile(r"<timezone>[^<]+</timezone>"), "<timezone>$PHISTORY_TIMEZONE</timezone>"),
     (
-        re.compile(r"\$PHISTORY_HOME/\.claude/projects/-tmp-phistory-work-[^/\s]+"),
+        # Encoded cwd under .claude/projects: -tmp-phistory-work-X on Linux,
+        # -private-var-folders-...-phistory-work-X on macOS. Match either.
+        re.compile(r"\$PHISTORY_HOME/\.claude/projects/-[^/\s]*phistory-work-[^/\s]+"),
         "$PHISTORY_HOME/.claude/projects/$PHISTORY_PROJECT",
     ),
     (re.compile(r"Bearer phistory-[A-Za-z0-9_-]+"), "Bearer <redacted>"),
@@ -63,20 +65,30 @@ def capture_target(
             TemporaryDirectory(prefix="phistory-home-", ignore_cleanup_errors=True) as home_dir,
             TemporaryDirectory(prefix="phistory-work-", ignore_cleanup_errors=True) as work_dir,
         ):
-            env = _capture_env(target, bin_dir, Path(home_dir))
+            env = _capture_env(target, bin_dir, Path(home_dir), Path(work_dir))
             env["PWD"] = str(Path(work_dir))
             argv = _capture_command(target, prompt_path, tap_output_dir)
-            result = run(argv, cwd=Path(work_dir), env=env, timeout=CAPTURE_TIMEOUT_SECONDS, check=False)
-            if _needs_claude_session_persistence_retry(target, result):
-                remove_if_exists(tap_output_dir)
-                prompt_path.unlink(missing_ok=True)
-                argv = _without_arg(argv, "--no-session-persistence")
+            if target.agent.tty_message:
+                result = run_pty(
+                    argv,
+                    cwd=Path(work_dir),
+                    env=env,
+                    timeout=CAPTURE_TIMEOUT_SECONDS,
+                    check=False,
+                    message=target.agent.tty_message,
+                )
+            else:
                 result = run(argv, cwd=Path(work_dir), env=env, timeout=CAPTURE_TIMEOUT_SECONDS, check=False)
-            if _needs_codex_api_key_retry(target, result):
-                remove_if_exists(tap_output_dir)
-                prompt_path.unlink(missing_ok=True)
-                env = {**env, "OPENAI_API_KEY": "phistory-fake-api-key"}
-                result = run(argv, cwd=Path(work_dir), env=env, timeout=CAPTURE_TIMEOUT_SECONDS, check=False)
+                if _needs_claude_session_persistence_retry(target, result):
+                    remove_if_exists(tap_output_dir)
+                    prompt_path.unlink(missing_ok=True)
+                    argv = _without_arg(argv, "--no-session-persistence")
+                    result = run(argv, cwd=Path(work_dir), env=env, timeout=CAPTURE_TIMEOUT_SECONDS, check=False)
+                if _needs_codex_api_key_retry(target, result):
+                    remove_if_exists(tap_output_dir)
+                    prompt_path.unlink(missing_ok=True)
+                    env = {**env, "OPENAI_API_KEY": "phistory-fake-api-key"}
+                    result = run(argv, cwd=Path(work_dir), env=env, timeout=CAPTURE_TIMEOUT_SECONDS, check=False)
         if not prompt_path.exists():
             detail = (result.stderr or result.stdout).strip()[-4000:]
             raise RuntimeError(f"capture command failed ({result.returncode})\n{detail}")
@@ -86,7 +98,9 @@ def capture_target(
             copy_trace(trace, target)
         replacements = {
             str(install_dir): "$PHISTORY_INSTALL",
+            str(Path(home_dir).resolve()): "$PHISTORY_HOME",
             str(home_dir): "$PHISTORY_HOME",
+            str(Path(work_dir).resolve()): "$PHISTORY_WORKSPACE",
             str(work_dir): "$PHISTORY_WORKSPACE",
         }
         _sanitize_file(prompt_path, replacements)
@@ -126,12 +140,16 @@ def capture_target(
         return CaptureResult(target.agent.id, target.version.version, "failed", error=str(exc))
 
 
-def _capture_env(target: CaptureTarget, bin_dir: Path, home_dir: Path | None = None) -> dict[str, str]:
+def _capture_env(
+    target: CaptureTarget, bin_dir: Path, home_dir: Path | None = None, work_dir: Path | None = None
+) -> dict[str, str]:
     home = home_dir or target.version_dir / ".home"
     for path in (home, home / ".config", home / ".cache", home / ".local" / "share", home / ".codex", home / ".claude"):
         path.mkdir(parents=True, exist_ok=True)
     if target.agent.fake_chatgpt_auth:
         _write_fake_chatgpt_auth(home)
+    if target.agent.home_profile == "claude":
+        _write_claude_onboarding(home, work_dir)
     if target.agent.home_profile == "hermes":
         _write_hermes_config(home)
     if target.agent.home_profile == "kimi":
@@ -227,6 +245,27 @@ def _upstream_client_args(run_args: tuple[str, ...]) -> list[str]:
 
 def _without_arg(argv: list[str], value: str) -> list[str]:
     return [arg for arg in argv if arg != value]
+
+
+def _write_claude_onboarding(home: Path, work_dir: Path | None = None) -> None:
+    # Interactive Claude Code gates the first request behind onboarding/trust/api-key
+    # dialogs that headless `-p` skips. Pre-seed the config so the TUI lands straight
+    # on the prompt. The approved key must match CLAUDE_CODE_INTERACTIVE.fake_env.
+    claude_dir = home / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    projects: dict[str, dict] = {}
+    if work_dir is not None:
+        trust = {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True, "allowedTools": []}
+        # Claude keys trust by its resolved cwd. On macOS a temp dir under /var
+        # resolves to /private/var, so seed both raw and resolved paths.
+        for path in {str(work_dir), str(Path(work_dir).resolve())}:
+            projects[path] = dict(trust)
+    config = {
+        "hasCompletedOnboarding": True,
+        "customApiKeyResponses": {"approved": ["phistory-fake"], "rejected": []},
+        "projects": projects,
+    }
+    (claude_dir / ".claude.json").write_text(json.dumps(config), encoding="utf-8")
 
 
 def _write_fake_chatgpt_auth(home: Path) -> None:
